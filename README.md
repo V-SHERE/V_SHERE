@@ -18,7 +18,6 @@ A cross-platform file sharing application built with Flutter. Share files direct
 ## 📱 Supported Platforms
 
 - ✅ Android
-- ✅ iOS (iPhone)
 - ✅ Windows
 - ⏳ macOS (coming soon)
 - ⏳ Linux (coming soon)

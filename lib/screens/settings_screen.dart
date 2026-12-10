@@ -1,3 +1,4 @@
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:file_picker/file_picker.dart';
@@ -19,7 +20,98 @@ class AppSettingsController {
     AppLanguage.khmer,
   );
   final ValueNotifier<bool> showIpWhenNotFound = ValueNotifier<bool>(true);
+  final ValueNotifier<bool> requireReceiveConfirmation =
+      ValueNotifier<bool>(true);
   final ValueNotifier<String> saveDirectory = ValueNotifier<String>('');
+
+  bool _isSaving = false;
+
+  Future<File?> _settingsFile() async {
+    if (kIsWeb) return null;
+
+    try {
+      String baseDir;
+      if (Platform.isWindows) {
+        baseDir = Platform.environment['APPDATA'] ??
+            Platform.environment['USERPROFILE'] ??
+            Directory.current.path;
+      } else if (Platform.isMacOS || Platform.isLinux) {
+        final home = Platform.environment['HOME'] ?? Directory.current.path;
+        baseDir = '$home/.config';
+      } else {
+        baseDir = Directory.systemTemp.path;
+      }
+
+      final dir = Directory('$baseDir${Platform.pathSeparator}VShere');
+      if (!await dir.exists()) {
+        await dir.create(recursive: true);
+      }
+      return File('${dir.path}${Platform.pathSeparator}v_shere_settings.json');
+    } catch (_) {
+      return null;
+    }
+  }
+
+  Future<void> load() async {
+    final file = await _settingsFile();
+    if (file == null || !await file.exists()) return;
+
+    try {
+      final raw = await file.readAsString();
+      if (raw.trim().isEmpty) return;
+
+      final data = jsonDecode(raw) as Map<String, dynamic>;
+
+      final themeStr = data['themeMode'] as String?;
+      if (themeStr == 'light') {
+        themeMode.value = ThemeMode.light;
+      } else if (themeStr == 'dark') {
+        themeMode.value = ThemeMode.dark;
+      }
+
+      final langStr = data['language'] as String?;
+      if (langStr != null) {
+        for (final item in AppLanguage.values) {
+          if (item.name == langStr) {
+            language.value = item;
+            break;
+          }
+        }
+      }
+
+      if (data['showIpWhenNotFound'] is bool) {
+        showIpWhenNotFound.value = data['showIpWhenNotFound'] as bool;
+      }
+      if (data['requireReceiveConfirmation'] is bool) {
+        requireReceiveConfirmation.value =
+            data['requireReceiveConfirmation'] as bool;
+      }
+      if (data['saveDirectory'] is String) {
+        saveDirectory.value = data['saveDirectory'] as String;
+      }
+    } catch (_) {}
+  }
+
+  Future<void> save() async {
+    if (_isSaving) return;
+    final file = await _settingsFile();
+    if (file == null) return;
+
+    _isSaving = true;
+    try {
+      final payload = <String, dynamic>{
+        'themeMode': themeMode.value == ThemeMode.light ? 'light' : 'dark',
+        'language': language.value.name,
+        'showIpWhenNotFound': showIpWhenNotFound.value,
+        'requireReceiveConfirmation': requireReceiveConfirmation.value,
+        'saveDirectory': saveDirectory.value,
+      };
+      await file.writeAsString(jsonEncode(payload), flush: true);
+    } catch (_) {
+    } finally {
+      _isSaving = false;
+    }
+  }
 }
 
 class SettingsScreen extends StatefulWidget {
@@ -71,6 +163,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
   Future<void> _loadInfo() async {
     try {
       final name = kIsWeb ? 'Web Browser' : await service.getLocalDeviceName();
+      final savedDir = _settings.saveDirectory.value.trim();
       final dir = kIsWeb
           ? _tr(
               km: 'មិនគាំទ្រលើ Web',
@@ -78,10 +171,18 @@ class _SettingsScreenState extends State<SettingsScreen> {
               zh: '浏览器中不可用',
               ja: 'ブラウザでは利用不可',
             )
-          : await service.getSaveDirectory();
+          : (savedDir.isNotEmpty
+              ? savedDir
+              : await service.getSaveDirectory());
+
+      if (!kIsWeb && savedDir.isNotEmpty) {
+        await service.setSaveDirectory(savedDir);
+      }
 
       if (!mounted) return;
       _settings.saveDirectory.value = dir;
+      await _settings.save();
+
       setState(() {
         _nameController.text = name;
         saveDirectory = dir;
@@ -183,6 +284,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
 
     if (!mounted) return;
     _settings.saveDirectory.value = selected;
+    await _settings.save();
     setState(() => saveDirectory = selected);
     ScaffoldMessenger.of(context).showSnackBar(
       SnackBar(
@@ -300,12 +402,13 @@ class _SettingsScreenState extends State<SettingsScreen> {
                               const TextStyle(fontSize: 12, color: subTextColor),
                         ),
                         value: isDark,
-                        onChanged: (value) {
+                        onChanged: (value) async {
                           setState(() {
                             _settings.themeMode.value = value
                                 ? ThemeMode.dark
                                 : ThemeMode.light;
                           });
+                          await _settings.save();
                         },
                       ),
                       Divider(color: borderColor),
@@ -374,9 +477,12 @@ class _SettingsScreenState extends State<SettingsScreen> {
                                     : textColor,
                                 fontWeight: FontWeight.w700,
                               ),
-                              onSelected: (_) => setState(
-                                () => _settings.language.value = entry.$1,
-                              ),
+                              onSelected: (_) async {
+                                setState(
+                                  () => _settings.language.value = entry.$1,
+                                );
+                                await _settings.save();
+                              },
                             ),
                         ],
                       ),
@@ -386,7 +492,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
 
                 const SizedBox(height: 12),
 
-                // ─── Discovery & Fallback IP When Not Found ───
+                // ─── Discovery, Fallback IP & Receive Security ───
                 Container(
                   padding: const EdgeInsets.all(16),
                   decoration: BoxDecoration(
@@ -398,7 +504,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
                       const Text(
-                        'DISCOVERY & IP FALLBACK',
+                        'DISCOVERY & SECURITY',
                         style: TextStyle(
                           fontSize: 10,
                           fontWeight: FontWeight.w800,
@@ -439,10 +545,11 @@ class _SettingsScreenState extends State<SettingsScreen> {
                               const TextStyle(fontSize: 12, color: subTextColor),
                         ),
                         value: _settings.showIpWhenNotFound.value,
-                        onChanged: (value) {
+                        onChanged: (value) async {
                           setState(() {
                             _settings.showIpWhenNotFound.value = value;
                           });
+                          await _settings.save();
                           if (value && localIpAddress.isEmpty) {
                             _loadLocalIp();
                           }
@@ -493,12 +600,6 @@ class _SettingsScreenState extends State<SettingsScreen> {
                                       ),
                               ),
                               IconButton(
-                                tooltip: _tr(
-                                  km: 'ផ្ទុក IP ឡើងវិញ',
-                                  en: 'Refresh IP',
-                                  zh: '刷新 IP',
-                                  ja: 'IPを更新',
-                                ),
                                 onPressed: loadingIp ? null : _loadLocalIp,
                                 icon: const Icon(
                                   Icons.refresh_rounded,
@@ -510,6 +611,46 @@ class _SettingsScreenState extends State<SettingsScreen> {
                           ),
                         ),
                       ],
+                      Divider(color: borderColor),
+                      SwitchListTile.adaptive(
+                        contentPadding: EdgeInsets.zero,
+                        activeTrackColor: accentColor,
+                        inactiveThumbColor: subTextColor,
+                        inactiveTrackColor: fieldColor,
+                        secondary: const Icon(
+                          Icons.verified_user_rounded,
+                          color: accentColor,
+                        ),
+                        title: Text(
+                          _tr(
+                            km: 'សួរការយល់ព្រមមុនទទួលឯកសារ',
+                            en: 'Confirm Before Receiving',
+                            zh: '接收前需要确认',
+                            ja: '受信前に確認する',
+                          ),
+                          style: const TextStyle(
+                            color: textColor,
+                            fontWeight: FontWeight.w600,
+                          ),
+                        ),
+                        subtitle: Text(
+                          _tr(
+                            km: 'បើកដើម្បីចុច Accept/Decline ឬបិទដើម្បីទទួលស្វ័យប្រវត្តិ',
+                            en: 'Accept/Decline incoming transfers or receive automatically',
+                            zh: '手动接受/拒绝或自动接收传入文件',
+                            ja: '受信の許可/拒否を選択、または自動受信',
+                          ),
+                          style:
+                              const TextStyle(fontSize: 12, color: subTextColor),
+                        ),
+                        value: _settings.requireReceiveConfirmation.value,
+                        onChanged: (value) async {
+                          setState(() {
+                            _settings.requireReceiveConfirmation.value = value;
+                          });
+                          await _settings.save();
+                        },
+                      ),
                     ],
                   ),
                 ),

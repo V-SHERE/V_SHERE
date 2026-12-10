@@ -3,8 +3,9 @@ import 'package:flutter/material.dart';
 import 'screens/main_shell.dart';
 import 'screens/settings_screen.dart';
 
-void main() {
+Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
+  await AppSettingsController.instance.load();
   runApp(const VShereApp());
 }
 
@@ -24,11 +25,11 @@ class VShereApp extends StatelessWidget {
         seedColor: accent,
         brightness: brightness,
       ),
-      tooltipTheme: const TooltipThemeData(
-        waitDuration: Duration(days: 365),
+      tooltipTheme: TooltipThemeData(
+        waitDuration: const Duration(days: 365),
         showDuration: Duration.zero,
-        decoration: BoxDecoration(color: Colors.transparent),
-        textStyle: TextStyle(fontSize: 0, color: Colors.transparent),
+        decoration: const BoxDecoration(color: Colors.transparent),
+        textStyle: const TextStyle(fontSize: 0, color: Colors.transparent),
       ),
     );
   }

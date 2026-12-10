@@ -1,5 +1,8 @@
+import 'dart:convert';
+
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 
 import '../services/transfer_service.dart';
 import 'main_shell.dart';
@@ -13,16 +16,26 @@ class SendScreen extends StatefulWidget {
 
 class _SendScreenState extends State<SendScreen> {
   final TextEditingController deviceController = TextEditingController();
+  final TextEditingController manualEndpointController = TextEditingController();
   final TransferService service = TransferService();
 
   List<PlatformFile> selectedFiles = [];
   bool sending = false;
+  bool _cancelRequested = false;
   double transferProgress = 0.0;
+  String speedText = '';
   String status = '';
 
   List<DiscoveredDevice> discoveredDevices = [];
   DiscoverySession? discoverySession;
-  DiscoveredDevice? selectedDevice;
+
+  /// បញ្ជីឧបករណ៍ដែលបានជ្រើសសម្រាប់ផ្ញើក្នុងពេលតែមួយ (គន្លឹះ: `${ip}:${port}`)
+  final Map<String, DiscoveredDevice> selectedDevicesMap =
+      <String, DiscoveredDevice>{};
+
+  String _deviceKey(DiscoveredDevice d) => '${d.ip}:${d.port}';
+
+  List<DiscoveredDevice> get selectedDevices => selectedDevicesMap.values.toList();
 
   @override
   void initState() {
@@ -47,10 +60,9 @@ class _SendScreenState extends State<SendScreen> {
             discoveredDevices.add(device);
           }
 
-          if (selectedDevice != null &&
-              selectedDevice!.ip == device.ip &&
-              selectedDevice!.port == device.port) {
-            selectedDevice = device;
+          final key = _deviceKey(device);
+          if (selectedDevicesMap.containsKey(key)) {
+            selectedDevicesMap[key] = device;
           }
         });
       },
@@ -78,33 +90,132 @@ class _SendScreenState extends State<SendScreen> {
               existing.ip == device.ip && existing.port == device.port,
         );
         if (!alreadyListed) discoveredDevices.add(device);
+        selectedDevicesMap[_deviceKey(device)] = device;
         status = '✓ រកឃើញ ${device.name}';
       });
     } else if (!discoveredDevices.any(
       (existing) => existing.name.toLowerCase() == targetName.toLowerCase(),
     )) {
       setState(() {
-        status = 'រកមិនឃើញ "$targetName" ទេ។ សូមពិនិត្យឈ្មោះឧបករណ៍ទទួល។';
+        status = 'រកមិនឃើញ "$targetName" ទេ។ អាចប្រើ Manual IP:Port ឬ QR បាន។';
       });
     }
   }
 
-  void selectDevice(DiscoveredDevice device) {
+  void toggleDeviceSelection(DiscoveredDevice device) {
+    final key = _deviceKey(device);
     setState(() {
-      selectedDevice = device;
-      deviceController.text = device.name;
-      status = '✓ បានភ្ជាប់ទៅកាន់ ${device.name}';
+      if (selectedDevicesMap.containsKey(key)) {
+        selectedDevicesMap.remove(key);
+        if (selectedDevicesMap.isEmpty) {
+          status = 'បានដក ${device.name} ចេញពីបញ្ជីផ្ញើ';
+        } else {
+          status = 'បានជ្រើស ${selectedDevicesMap.length} ឧបករណ៍';
+        }
+      } else {
+        selectedDevicesMap[key] = device;
+        manualEndpointController.text = '${device.ip}:${device.port}';
+        status = '✓ បានជ្រើស ${selectedDevicesMap.length} ឧបករណ៍សម្រាប់ផ្ញើ';
+      }
     });
   }
 
-  void _onDeviceInputChanged(String value) {
-    final trimmed = value.trim().toLowerCase();
+  void _selectAllNearbyDevices() {
+    if (discoveredDevices.isEmpty) return;
     setState(() {
-      if (selectedDevice != null &&
-          selectedDevice!.name.toLowerCase() != trimmed) {
-        selectedDevice = null;
+      for (final d in discoveredDevices) {
+        selectedDevicesMap[_deviceKey(d)] = d;
       }
+      status = '✓ បានជ្រើសទាំងអស់ (${selectedDevicesMap.length} ឧបករណ៍)';
     });
+  }
+
+  void _clearSelectedDevices() {
+    setState(() {
+      selectedDevicesMap.clear();
+      status = '';
+    });
+  }
+
+  void _onDeviceFilterChanged(String value) {
+    final trimmed = value.trim().toLowerCase();
+    if (trimmed.isEmpty) {
+      setState(() {});
+      return;
+    }
+
+    final matches = discoveredDevices
+        .where((d) => d.name.toLowerCase().contains(trimmed))
+        .toList();
+    if (matches.isNotEmpty) {
+      setState(() {
+        for (final m in matches) {
+          selectedDevicesMap[_deviceKey(m)] = m;
+        }
+        status = '✓ បានជ្រើស ${matches.length} ឧបករណ៍ដែលផ្គូផ្គង';
+      });
+    } else {
+      setState(() {});
+    }
+  }
+
+  void _addManualOrQrTarget(String rawInput) {
+    final trimmed = rawInput.trim();
+    if (trimmed.isEmpty) return;
+
+    try {
+      String? ip;
+      int port = 4040;
+      String labelName = '';
+
+      if (trimmed.startsWith('V-SHERE_QR:')) {
+        final jsonPart = trimmed.substring('V-SHERE_QR:'.length);
+        final decoded = jsonDecode(jsonPart) as Map<String, dynamic>;
+        ip = (decoded['ip'] as String?)?.trim();
+        port = (decoded['port'] as int?) ?? 4040;
+        labelName = (decoded['name'] as String?)?.trim() ?? '';
+      } else {
+        final parts = trimmed.split(':');
+        ip = parts[0].trim();
+        if (parts.length > 1) {
+          port = int.tryParse(parts[1].trim()) ?? 4040;
+        }
+      }
+
+      if (ip == null || ip.isEmpty) {
+        setState(() {
+          status = '⚠ ទម្រង់ IP មិនត្រឹមត្រូវ (ឧ. 192.168.1.10:4040)';
+        });
+        return;
+      }
+
+      final manualDevice = DiscoveredDevice(
+        name: labelName.isNotEmpty ? labelName : '$ip:$port',
+        ip: ip,
+        port: port,
+        platform: 'manual',
+      );
+
+      setState(() {
+        selectedDevicesMap[_deviceKey(manualDevice)] = manualDevice;
+        manualEndpointController.clear();
+        status =
+            '✓ បានបន្ថែម $ip:$port (${selectedDevicesMap.length} ឧបករណ៍)';
+      });
+    } catch (_) {
+      setState(() => status = '⚠ មិនអាចអាន QR / IP:Port នេះបានទេ');
+    }
+  }
+
+  Future<void> _pasteQrFromClipboard() async {
+    final data = await Clipboard.getData(Clipboard.kTextPlain);
+    final text = data?.text?.trim() ?? '';
+    if (text.isEmpty) {
+      if (!mounted) return;
+      setState(() => status = '⚠ Clipboard ទទេ');
+      return;
+    }
+    _addManualOrQrTarget(text);
   }
 
   Future<void> pickFiles() async {
@@ -124,6 +235,7 @@ class _SendScreenState extends State<SendScreen> {
       }).toList();
       if (!sending) {
         transferProgress = 0.0;
+        speedText = '';
       }
     });
   }
@@ -134,6 +246,7 @@ class _SendScreenState extends State<SendScreen> {
       selectedFiles.removeAt(index);
       if (selectedFiles.isEmpty) {
         transferProgress = 0.0;
+        speedText = '';
       }
     });
   }
@@ -148,15 +261,50 @@ class _SendScreenState extends State<SendScreen> {
     return '${(bytes / (1024 * 1024 * 1024)).toStringAsFixed(1)} GB';
   }
 
+  String _formatSpeed(double bytesPerSecond) {
+    if (bytesPerSecond <= 0) return '';
+    if (bytesPerSecond < 1024 * 1024) {
+      return '${(bytesPerSecond / 1024).toStringAsFixed(1)} KB/s';
+    }
+    return '${(bytesPerSecond / (1024 * 1024)).toStringAsFixed(1)} MB/s';
+  }
+
+  void cancelSending() {
+    if (!sending) return;
+    setState(() {
+      _cancelRequested = true;
+      status = 'កំពុងបោះបង់ការផ្ញើ...';
+    });
+  }
+
   Future<void> sendFiles() async {
     if (sending) return;
 
-    final target = deviceController.text.trim();
+    final manualRaw = manualEndpointController.text.trim();
+    if (manualRaw.isNotEmpty) {
+      _addManualOrQrTarget(manualRaw);
+    }
 
-    if (target.isEmpty) {
-      setState(() => status = '⚠ សូមជ្រើសរើសឧបករណ៍ទទួលជាមុនសិន');
+    List<DiscoveredDevice> targets = selectedDevices;
+
+    if (targets.isEmpty && deviceController.text.trim().isNotEmpty) {
+      final resolved = await service.resolveTargetDevice(
+        deviceController.text.trim(),
+        discoveredDevices,
+      );
+      if (!mounted) return;
+      if (resolved != null) {
+        targets = [resolved];
+      }
+    }
+
+    if (targets.isEmpty) {
+      setState(() {
+        status = '⚠ សូមជ្រើសរើសឧបករណ៍យ៉ាងហោចណាស់មួយ ឬបញ្ចូល IP:Port';
+      });
       return;
     }
+
     if (selectedFiles.isEmpty) {
       setState(() => status = '⚠ សូមជ្រើសរើសឯកសារយ៉ាងហោចណាស់មួយ');
       return;
@@ -164,61 +312,95 @@ class _SendScreenState extends State<SendScreen> {
 
     setState(() {
       sending = true;
+      _cancelRequested = false;
       transferProgress = 0.0;
-      status = 'កំពុងស្វែងរកឧបករណ៍...';
+      speedText = '';
+      status = 'កំពុងត្រៀមផ្ញើទៅកាន់ ${targets.length} ឧបករណ៍...';
     });
 
-    final targetDevice = await service.resolveTargetDevice(
-      target,
-      discoveredDevices,
-    );
-    if (!mounted) return;
-
-    if (targetDevice == null) {
-      setState(() {
-        sending = false;
-        status = '✗ រកមិនឃើញឧបករណ៍ "$target"';
-      });
-      return;
-    }
-
-    setState(() {
-      selectedDevice = targetDevice;
-    });
+    final totalSteps = targets.length * selectedFiles.length;
+    int completedSteps = 0;
+    int sentBytesSoFar = 0;
+    final stopwatch = Stopwatch()..start();
 
     try {
-      for (int i = 0; i < selectedFiles.length; i++) {
-        if (!mounted) return;
-        final file = selectedFiles[i];
+      for (int dIdx = 0; dIdx < targets.length; dIdx++) {
+        final targetDevice = targets[dIdx];
 
-        setState(() {
-          transferProgress = i / selectedFiles.length;
-          status = 'កំពុងផ្ញើ ${i + 1}/${selectedFiles.length}: ${file.name}';
-        });
+        for (int fIdx = 0; fIdx < selectedFiles.length; fIdx++) {
+          if (!mounted) return;
+          if (_cancelRequested) {
+            setState(() {
+              status = '⚠ បានបោះបង់ការផ្ញើឯកសារ';
+              speedText = '';
+            });
+            return;
+          }
 
-        await service.sendFile(
-          receiverIp: targetDevice.ip,
-          receiverPort: targetDevice.port,
-          file: file,
-        );
-        if (!mounted) return;
+          final file = selectedFiles[fIdx];
+          final elapsedSec = stopwatch.elapsedMilliseconds / 1000.0;
+          final currentSpeed = elapsedSec > 0.1
+              ? _formatSpeed(sentBytesSoFar / elapsedSec)
+              : '';
 
-        setState(() {
-          transferProgress = (i + 1) / selectedFiles.length;
-        });
+          setState(() {
+            transferProgress =
+                totalSteps == 0 ? 0.0 : completedSteps / totalSteps;
+            speedText = currentSpeed;
+            status =
+                '[${dIdx + 1}/${targets.length} ${targetDevice.name}] ផ្ញើ ${fIdx + 1}/${selectedFiles.length}: ${file.name}';
+          });
+
+          await service.sendFile(
+            receiverIp: targetDevice.ip,
+            receiverPort: targetDevice.port,
+            file: file,
+          );
+          if (!mounted) return;
+
+          completedSteps++;
+          sentBytesSoFar += file.size;
+
+          final doneElapsedSec = stopwatch.elapsedMilliseconds / 1000.0;
+          final doneSpeed = doneElapsedSec > 0.1
+              ? _formatSpeed(sentBytesSoFar / doneElapsedSec)
+              : '';
+
+          setState(() {
+            transferProgress =
+                totalSteps == 0 ? 1.0 : completedSteps / totalSteps;
+            speedText = doneSpeed;
+          });
+        }
       }
 
       if (!mounted) return;
+      if (_cancelRequested) {
+        setState(() {
+          status = '⚠ បានបោះបង់ការផ្ញើឯកសារ';
+          speedText = '';
+        });
+        return;
+      }
+
       setState(() {
-        status = '✓ ផ្ញើឯកសារទាំងអស់បានជោគជ័យ!';
+        status =
+            '✓ ផ្ញើទៅកាន់ ${targets.length} ឧបករណ៍បានជោគជ័យ!';
         transferProgress = 1.0;
       });
     } catch (error) {
       if (!mounted) return;
-      setState(() => status = '✗ $error');
+      setState(() {
+        status = _cancelRequested ? '⚠ បានបោះបង់ការផ្ញើឯកសារ' : '✗ $error';
+        speedText = '';
+      });
     } finally {
+      stopwatch.stop();
       if (mounted) {
-        setState(() => sending = false);
+        setState(() {
+          sending = false;
+          _cancelRequested = false;
+        });
       }
     }
   }
@@ -227,6 +409,7 @@ class _SendScreenState extends State<SendScreen> {
   void dispose() {
     discoverySession?.stop();
     deviceController.dispose();
+    manualEndpointController.dispose();
     super.dispose();
   }
 
@@ -355,10 +538,8 @@ class _SendScreenState extends State<SendScreen> {
   @override
   Widget build(BuildContext context) {
     final totalBytes = selectedFiles.fold<int>(0, (sum, f) => sum + f.size);
-    final isLinked =
-        selectedDevice != null &&
-        selectedDevice!.name.toLowerCase() ==
-            deviceController.text.trim().toLowerCase();
+    final selectedCount = selectedDevicesMap.length;
+    final isLinked = selectedCount > 0;
 
     final isDark = Theme.of(context).brightness == Brightness.dark;
     final bgColor =
@@ -391,7 +572,6 @@ class _SendScreenState extends State<SendScreen> {
             ),
             child: const Icon(Icons.menu_rounded, size: 18, color: textColor),
           ),
-          tooltip: 'Menu',
           onPressed: sending
               ? null
               : () {
@@ -406,7 +586,6 @@ class _SendScreenState extends State<SendScreen> {
         ),
         actions: [
           IconButton(
-            tooltip: 'Back to Home',
             onPressed: sending
                 ? null
                 : () {
@@ -435,9 +614,9 @@ class _SendScreenState extends State<SendScreen> {
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              // ─── Receiver Input ───
+              // ─── Receivers (Multi-Select) + Manual IP:Port + Quick QR ───
               Container(
-                padding: const EdgeInsets.all(16),
+                padding: const EdgeInsets.all(14),
                 decoration: _homeStyleCard(
                   baseCard: baseCard,
                   accent: cardAccent,
@@ -449,7 +628,7 @@ class _SendScreenState extends State<SendScreen> {
                     Row(
                       children: [
                         const Text(
-                          'RECEIVER',
+                          'RECEIVERS',
                           style: TextStyle(
                             fontSize: 10.5,
                             fontWeight: FontWeight.w800,
@@ -458,7 +637,7 @@ class _SendScreenState extends State<SendScreen> {
                           ),
                         ),
                         const Spacer(),
-                        if (isLinked)
+                        if (isLinked) ...[
                           Container(
                             padding: const EdgeInsets.symmetric(
                               horizontal: 8,
@@ -468,18 +647,18 @@ class _SendScreenState extends State<SendScreen> {
                               color: mintPrimary.withValues(alpha: 0.15),
                               borderRadius: BorderRadius.circular(8),
                             ),
-                            child: const Row(
+                            child: Row(
                               mainAxisSize: MainAxisSize.min,
                               children: [
-                                Icon(
+                                const Icon(
                                   Icons.circle,
                                   size: 6,
                                   color: mintPrimary,
                                 ),
-                                SizedBox(width: 5),
+                                const SizedBox(width: 5),
                                 Text(
-                                  'Linked',
-                                  style: TextStyle(
+                                  '$selectedCount selected',
+                                  style: const TextStyle(
                                     fontSize: 10,
                                     fontWeight: FontWeight.w700,
                                     color: mintPrimary,
@@ -488,23 +667,97 @@ class _SendScreenState extends State<SendScreen> {
                               ],
                             ),
                           ),
+                          if (!sending) ...[
+                            const SizedBox(width: 8),
+                            GestureDetector(
+                              onTap: _clearSelectedDevices,
+                              child: const Text(
+                                'Clear',
+                                style: TextStyle(
+                                  fontSize: 10.5,
+                                  fontWeight: FontWeight.w600,
+                                  color: Colors.redAccent,
+                                ),
+                              ),
+                            ),
+                          ],
+                        ],
                       ],
                     ),
-                    const SizedBox(height: 10),
+
+                    if (selectedDevices.isNotEmpty) ...[
+                      const SizedBox(height: 8),
+                      SizedBox(
+                        height: 32,
+                        child: ListView.separated(
+                          scrollDirection: Axis.horizontal,
+                          itemCount: selectedDevices.length,
+                          separatorBuilder: (_, _) => const SizedBox(width: 6),
+                          itemBuilder: (context, idx) {
+                            final dev = selectedDevices[idx];
+                            return Container(
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 9,
+                                vertical: 4,
+                              ),
+                              decoration: BoxDecoration(
+                                color: mintPrimary.withValues(alpha: 0.14),
+                                borderRadius: BorderRadius.circular(10),
+                                border: Border.all(
+                                  color: mintPrimary.withValues(alpha: 0.35),
+                                ),
+                              ),
+                              child: Row(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  const Icon(
+                                    Icons.check_circle_rounded,
+                                    size: 13,
+                                    color: mintPrimary,
+                                  ),
+                                  const SizedBox(width: 5),
+                                  Text(
+                                    dev.name,
+                                    style: const TextStyle(
+                                      fontSize: 11,
+                                      fontWeight: FontWeight.w700,
+                                      color: textColor,
+                                    ),
+                                  ),
+                                  if (!sending) ...[
+                                    const SizedBox(width: 4),
+                                    GestureDetector(
+                                      onTap: () => toggleDeviceSelection(dev),
+                                      child: const Icon(
+                                        Icons.close_rounded,
+                                        size: 13,
+                                        color: subTextColor,
+                                      ),
+                                    ),
+                                  ],
+                                ],
+                              ),
+                            );
+                          },
+                        ),
+                      ),
+                    ],
+
+                    const SizedBox(height: 8),
                     TextField(
                       controller: deviceController,
                       enabled: !sending,
                       style: const TextStyle(
-                        fontSize: 14,
+                        fontSize: 13.5,
                         fontWeight: FontWeight.w600,
                         color: textColor,
                       ),
                       decoration: InputDecoration(
-                        hintText: 'Device name',
+                        hintText: 'Filter or select multiple devices below...',
                         hintStyle: TextStyle(
                           color: subTextColor.withValues(alpha: 0.7),
                           fontWeight: FontWeight.normal,
-                          fontSize: 13,
+                          fontSize: 12.5,
                         ),
                         prefixIcon: const Padding(
                           padding: EdgeInsets.all(10),
@@ -522,10 +775,7 @@ class _SendScreenState extends State<SendScreen> {
                                   color: subTextColor,
                                 ),
                                 onPressed: () {
-                                  setState(() {
-                                    deviceController.clear();
-                                    selectedDevice = null;
-                                  });
+                                  setState(() => deviceController.clear());
                                 },
                               )
                             : null,
@@ -533,22 +783,90 @@ class _SendScreenState extends State<SendScreen> {
                         filled: true,
                         fillColor: innerFieldColor,
                         contentPadding: const EdgeInsets.symmetric(
-                          vertical: 12,
+                          vertical: 10,
                           horizontal: 14,
                         ),
                         border: OutlineInputBorder(
                           borderRadius: BorderRadius.circular(14),
                           borderSide: BorderSide.none,
                         ),
-                        focusedBorder: OutlineInputBorder(
-                          borderRadius: BorderRadius.circular(14),
-                          borderSide: const BorderSide(
-                            color: cyanPrimary,
-                            width: 1.4,
+                      ),
+                      onChanged: _onDeviceFilterChanged,
+                    ),
+                    const SizedBox(height: 8),
+                    Row(
+                      children: [
+                        Expanded(
+                          child: TextField(
+                            controller: manualEndpointController,
+                            enabled: !sending,
+                            style: const TextStyle(
+                              fontSize: 12.5,
+                              color: textColor,
+                            ),
+                            decoration: InputDecoration(
+                              hintText: 'Add IP:Port (e.g. 192.168.1.5:4040)',
+                              hintStyle: TextStyle(
+                                color: subTextColor.withValues(alpha: 0.7),
+                                fontSize: 12,
+                              ),
+                              prefixIcon: const Icon(
+                                Icons.lan_rounded,
+                                size: 17,
+                                color: cyanPrimary,
+                              ),
+                              isDense: true,
+                              filled: true,
+                              fillColor: innerFieldColor,
+                              contentPadding: const EdgeInsets.symmetric(
+                                vertical: 9,
+                                horizontal: 12,
+                              ),
+                              border: OutlineInputBorder(
+                                borderRadius: BorderRadius.circular(12),
+                                borderSide: BorderSide.none,
+                              ),
+                            ),
+                            onSubmitted: _addManualOrQrTarget,
                           ),
                         ),
-                      ),
-                      onChanged: _onDeviceInputChanged,
+                        const SizedBox(width: 8),
+                        IconButton(
+                          onPressed: sending
+                              ? null
+                              : () => _addManualOrQrTarget(
+                                    manualEndpointController.text,
+                                  ),
+                          style: IconButton.styleFrom(
+                            backgroundColor:
+                                cyanPrimary.withValues(alpha: 0.14),
+                            shape: RoundedRectangleBorder(
+                              borderRadius: BorderRadius.circular(12),
+                            ),
+                          ),
+                          icon: const Icon(
+                            Icons.add_link_rounded,
+                            size: 18,
+                            color: cyanPrimary,
+                          ),
+                        ),
+                        const SizedBox(width: 4),
+                        IconButton(
+                          onPressed: sending ? null : _pasteQrFromClipboard,
+                          style: IconButton.styleFrom(
+                            backgroundColor:
+                                mintPrimary.withValues(alpha: 0.14),
+                            shape: RoundedRectangleBorder(
+                              borderRadius: BorderRadius.circular(12),
+                            ),
+                          ),
+                          icon: const Icon(
+                            Icons.qr_code_scanner_rounded,
+                            size: 18,
+                            color: mintPrimary,
+                          ),
+                        ),
+                      ],
                     ),
                   ],
                 ),
@@ -556,7 +874,7 @@ class _SendScreenState extends State<SendScreen> {
 
               const SizedBox(height: 12),
 
-              // ─── Nearby Devices ───
+              // ─── Nearby Devices (Tap to toggle multiple) ───
               Row(
                 children: [
                   const Icon(
@@ -596,6 +914,20 @@ class _SendScreenState extends State<SendScreen> {
                     ),
                   ],
                   const Spacer(),
+                  if (discoveredDevices.isNotEmpty && !sending) ...[
+                    GestureDetector(
+                      onTap: _selectAllNearbyDevices,
+                      child: const Text(
+                        'All',
+                        style: TextStyle(
+                          fontSize: 11,
+                          fontWeight: FontWeight.w700,
+                          color: mintPrimary,
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: 12),
+                  ],
                   GestureDetector(
                     onTap: sending
                         ? null
@@ -654,7 +986,7 @@ class _SendScreenState extends State<SendScreen> {
                       SizedBox(width: 10),
                       Expanded(
                         child: Text(
-                          'Scanning for receivers...',
+                          'Scanning for receivers... Tap multiple to select',
                           style: TextStyle(
                             fontSize: 12,
                             color: subTextColor,
@@ -674,12 +1006,12 @@ class _SendScreenState extends State<SendScreen> {
                     itemBuilder: (context, index) {
                       final device = discoveredDevices[index];
                       final isSelected =
-                          selectedDevice == device ||
-                          deviceController.text.trim().toLowerCase() ==
-                              device.name.toLowerCase();
+                          selectedDevicesMap.containsKey(_deviceKey(device));
 
                       return GestureDetector(
-                        onTap: sending ? null : () => selectDevice(device),
+                        onTap: sending
+                            ? null
+                            : () => toggleDeviceSelection(device),
                         child: AnimatedContainer(
                           duration: const Duration(milliseconds: 200),
                           padding: const EdgeInsets.symmetric(
@@ -708,7 +1040,7 @@ class _SendScreenState extends State<SendScreen> {
                             children: [
                               Icon(
                                 isSelected
-                                    ? Icons.check_circle_rounded
+                                    ? Icons.check_box_rounded
                                     : _getPlatformIcon(device.platform),
                                 size: 15,
                                 color: isSelected
@@ -789,6 +1121,7 @@ class _SendScreenState extends State<SendScreen> {
                         onTap: () => setState(() {
                           selectedFiles.clear();
                           transferProgress = 0.0;
+                          speedText = '';
                         }),
                         child: const Text(
                           'Clear',
@@ -945,7 +1278,7 @@ class _SendScreenState extends State<SendScreen> {
 
               const SizedBox(height: 10),
 
-              // ─── Status & Progress ───
+              // ─── Status, Speed & Progress ───
               if (status.isNotEmpty || sending) ...[
                 if (sending || transferProgress > 0) ...[
                   Row(
@@ -963,6 +1296,17 @@ class _SendScreenState extends State<SendScreen> {
                         ),
                       ),
                       const SizedBox(width: 8),
+                      if (speedText.isNotEmpty) ...[
+                        Text(
+                          speedText,
+                          style: const TextStyle(
+                            fontSize: 11.5,
+                            fontWeight: FontWeight.w600,
+                            color: mintPrimary,
+                          ),
+                        ),
+                        const SizedBox(width: 8),
+                      ],
                       Text(
                         '${(transferProgress * 100).round()}%',
                         style: const TextStyle(
@@ -999,43 +1343,59 @@ class _SendScreenState extends State<SendScreen> {
                 ],
               ],
 
-              // ─── Send Action Button ───
+              // ─── Send / Cancel Action Button ───
               SizedBox(
                 width: double.infinity,
                 height: 52,
-                child: ElevatedButton.icon(
-                  onPressed: sending ? null : sendFiles,
-                  style: ElevatedButton.styleFrom(
-                    backgroundColor: cyanPrimary,
-                    foregroundColor: const Color(0xFF060A12),
-                    disabledBackgroundColor: baseCard,
-                    disabledForegroundColor: subTextColor,
-                    shape: RoundedRectangleBorder(
-                      borderRadius: BorderRadius.circular(16),
-                    ),
-                  ),
-                  icon: sending
-                      ? const SizedBox(
-                          width: 18,
-                          height: 18,
-                          child: CircularProgressIndicator(
-                            strokeWidth: 2,
-                            color: Color(0xFF060A12),
+                child: sending
+                    ? ElevatedButton.icon(
+                        onPressed: cancelSending,
+                        style: ElevatedButton.styleFrom(
+                          backgroundColor:
+                              Colors.redAccent.withValues(alpha: 0.18),
+                          foregroundColor: Colors.redAccent,
+                          shape: RoundedRectangleBorder(
+                            borderRadius: BorderRadius.circular(16),
+                            side: BorderSide(
+                              color: Colors.redAccent.withValues(alpha: 0.4),
+                            ),
                           ),
-                        )
-                      : const Icon(Icons.send_rounded),
-                  label: Text(
-                    sending
-                        ? 'កំពុងផ្ញើ...'
-                        : selectedFiles.isEmpty
-                            ? 'Send Files'
-                            : 'Send (${selectedFiles.length})',
-                    style: const TextStyle(
-                      fontWeight: FontWeight.w800,
-                      fontSize: 15,
-                    ),
-                  ),
-                ),
+                        ),
+                        icon: const Icon(Icons.close_rounded),
+                        label: const Text(
+                          'Cancel Transfer',
+                          style: TextStyle(
+                            fontWeight: FontWeight.w800,
+                            fontSize: 15,
+                          ),
+                        ),
+                      )
+                    : ElevatedButton.icon(
+                        onPressed: sendFiles,
+                        style: ElevatedButton.styleFrom(
+                          backgroundColor: cyanPrimary,
+                          foregroundColor: const Color(0xFF060A12),
+                          disabledBackgroundColor: baseCard,
+                          disabledForegroundColor: subTextColor,
+                          shape: RoundedRectangleBorder(
+                            borderRadius: BorderRadius.circular(16),
+                          ),
+                        ),
+                        icon: const Icon(Icons.send_rounded),
+                        label: Text(
+                          selectedFiles.isEmpty
+                              ? 'Send Files'
+                              : selectedCount > 1
+                                  ? 'Send (${selectedFiles.length}) to $selectedCount Devices'
+                                  : 'Send (${selectedFiles.length})',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(
+                            fontWeight: FontWeight.w800,
+                            fontSize: 14.5,
+                          ),
+                        ),
+                      ),
               ),
               const SizedBox(height: 6),
             ],

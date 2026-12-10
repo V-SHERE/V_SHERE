@@ -1,8 +1,10 @@
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 
 import '../services/transfer_service.dart';
 import 'main_shell.dart';
@@ -19,6 +21,7 @@ class _ReceiveScreenState extends State<ReceiveScreen> {
   final service = TransferService();
 
   String deviceName = '';
+  String localIp = '';
   String status = kIsWeb
       ? 'File receiving is available in the Windows and Android apps.'
       : 'Receiver is not running';
@@ -35,7 +38,149 @@ class _ReceiveScreenState extends State<ReceiveScreen> {
       saveDirectory = 'Unavailable in a web browser';
     } else {
       loadSaveDirectory();
+      _loadLocalIp();
     }
+  }
+
+  Future<void> _loadLocalIp() async {
+    if (kIsWeb) return;
+    try {
+      final interfaces = await NetworkInterface.list(
+        type: InternetAddressType.IPv4,
+        includeLoopback: false,
+      );
+      for (final iface in interfaces) {
+        for (final addr in iface.addresses) {
+          if (!addr.isLoopback) {
+            if (!mounted) return;
+            setState(() => localIp = addr.address);
+            return;
+          }
+        }
+      }
+    } catch (_) {}
+  }
+
+  String _buildQrPayload() {
+    final payload = {
+      'app': 'V-Shere',
+      'name': deviceName.isNotEmpty ? deviceName : 'V-Shere Receiver',
+      'ip': localIp,
+      'port': 4040,
+    };
+    return 'V-SHERE_QR:${jsonEncode(payload)}';
+  }
+
+  void _showQuickConnectQrDialog() {
+    final payload = _buildQrPayload();
+    showDialog<void>(
+      context: context,
+      builder: (context) => AlertDialog(
+        backgroundColor: const Color(0xFF0E1626),
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),
+        title: const Text(
+          'Quick Connect QR',
+          style: TextStyle(color: Color(0xFFF8FAFC), fontWeight: FontWeight.w800),
+        ),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Container(
+              width: double.infinity,
+              padding: const EdgeInsets.all(14),
+              decoration: BoxDecoration(
+                color: const Color(0xFF080D18),
+                borderRadius: BorderRadius.circular(14),
+                border: Border.all(
+                  color: const Color(0xFF00D9FF).withValues(alpha: 0.25),
+                ),
+              ),
+              child: SelectableText(
+                payload,
+                style: const TextStyle(
+                  fontSize: 12,
+                  color: Color(0xFF00D9FF),
+                  fontWeight: FontWeight.w600,
+                ),
+              ),
+            ),
+            const SizedBox(height: 10),
+            const Text(
+              'Copy QR code នេះ ហើយចុច icon QR នៅលើ Send Files ដើម្បីភ្ជាប់រហ័ស។',
+              style: TextStyle(fontSize: 12, color: Color(0xFF94A3B8)),
+            ),
+          ],
+        ),
+        actions: [
+          TextButton.icon(
+            onPressed: () async {
+              await Clipboard.setData(ClipboardData(text: payload));
+              if (!context.mounted) return;
+              Navigator.pop(context);
+              showSnackBar('Copied Quick Connect QR');
+            },
+            icon: const Icon(Icons.copy_rounded, size: 16, color: Color(0xFF00D9FF)),
+            label: const Text(
+              'Copy QR',
+              style: TextStyle(color: Color(0xFF00D9FF)),
+            ),
+          ),
+          TextButton(
+            onPressed: () => Navigator.pop(context),
+            child: const Text(
+              'Close',
+              style: TextStyle(color: Color(0xFF94A3B8)),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Future<bool> _askReceiveConfirmation(ReceivedFile file) async {
+    final requireConfirm =
+        AppSettingsController.instance.requireReceiveConfirmation.value;
+    if (!requireConfirm || !mounted) return true;
+
+    final result = await showDialog<bool>(
+      context: context,
+      barrierDismissible: false,
+      builder: (context) => AlertDialog(
+        backgroundColor: const Color(0xFF0E1626),
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),
+        title: const Text(
+          'Incoming File Request',
+          style: TextStyle(color: Color(0xFFF8FAFC), fontWeight: FontWeight.w800),
+        ),
+        content: Text(
+          'តើអ្នកចង់ទទួលឯកសារ "${file.name}" ឬទេ?',
+          style: const TextStyle(color: Color(0xFFE2E8F0), fontSize: 13.5),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context, false),
+            child: const Text(
+              'Decline',
+              style: TextStyle(color: Colors.redAccent),
+            ),
+          ),
+          ElevatedButton(
+            style: ElevatedButton.styleFrom(
+              backgroundColor: const Color(0xFF00D9FF),
+              foregroundColor: const Color(0xFF060A12),
+            ),
+            onPressed: () => Navigator.pop(context, true),
+            child: const Text(
+              'Accept',
+              style: TextStyle(fontWeight: FontWeight.w700),
+            ),
+          ),
+        ],
+      ),
+    );
+
+    return result ?? false;
   }
 
   void showSnackBar(
@@ -61,6 +206,48 @@ class _ReceiveScreenState extends State<ReceiveScreen> {
     setState(() {
       saveDirectory = path;
     });
+  }
+
+  Future<void> openReceivedFile(ReceivedFile receivedFile) async {
+    if (kIsWeb) return;
+    try {
+      final file = File(receivedFile.path);
+      if (!await file.exists()) {
+        showSnackBar('File not found on disk');
+        return;
+      }
+      if (Platform.isWindows) {
+        await Process.start('cmd', ['/c', 'start', '', file.path]);
+      } else if (Platform.isMacOS) {
+        await Process.start('open', [file.path]);
+      } else if (Platform.isLinux) {
+        await Process.start('xdg-open', [file.path]);
+      } else {
+        showSnackBar('Path: ${file.path}');
+      }
+    } catch (error) {
+      showSnackBar('Could not open ${receivedFile.name}: $error');
+    }
+  }
+
+  Future<void> showInFolder(ReceivedFile receivedFile) async {
+    if (kIsWeb) return;
+    try {
+      final file = File(receivedFile.path);
+      if (Platform.isWindows) {
+        if (await file.exists()) {
+          await Process.start('explorer.exe', ['/select,', file.path]);
+        } else {
+          await Process.start('explorer.exe', [file.parent.path]);
+        }
+      } else if (Platform.isMacOS) {
+        await Process.start('open', ['-R', file.path]);
+      } else if (Platform.isLinux) {
+        await Process.start('xdg-open', [file.parent.path]);
+      }
+    } catch (error) {
+      showSnackBar('Could not open folder: $error');
+    }
   }
 
   Future<void> saveReceivedFile(ReceivedFile receivedFile) async {
@@ -118,9 +305,24 @@ class _ReceiveScreenState extends State<ReceiveScreen> {
 
     try {
       final name = await service.getLocalDeviceName();
+      await _loadLocalIp();
       await service.startReceiver(
-        onFileReceived: (file) {
+        onFileReceived: (file) async {
           if (!mounted) return;
+
+          final accepted = await _askReceiveConfirmation(file);
+          if (!mounted) return;
+
+          if (!accepted) {
+            try {
+              final f = File(file.path);
+              if (await f.exists()) {
+                await f.delete();
+              }
+            } catch (_) {}
+            setState(() => status = '✗ Declined: ${file.name}');
+            return;
+          }
 
           setState(() {
             receivedFiles.insert(0, file);
@@ -236,7 +438,6 @@ class _ReceiveScreenState extends State<ReceiveScreen> {
             ),
             child: const Icon(Icons.menu_rounded, size: 18, color: textColor),
           ),
-          tooltip: 'Menu',
           onPressed: () {
             context.findAncestorStateOfType<MainShellState>()?.openDrawer();
           },
@@ -249,8 +450,26 @@ class _ReceiveScreenState extends State<ReceiveScreen> {
           ),
         ),
         actions: [
+          if (!isWeb)
+            IconButton(
+              onPressed: _showQuickConnectQrDialog,
+              icon: Container(
+                padding: const EdgeInsets.all(7),
+                decoration: BoxDecoration(
+                  color: cyanPrimary.withValues(alpha: 0.08),
+                  borderRadius: BorderRadius.circular(11),
+                  border: Border.all(
+                    color: cyanPrimary.withValues(alpha: 0.18),
+                  ),
+                ),
+                child: const Icon(
+                  Icons.qr_code_2_rounded,
+                  size: 18,
+                  color: cyanPrimary,
+                ),
+              ),
+            ),
           IconButton(
-            tooltip: 'Back to Home',
             onPressed: () {
               context.findAncestorStateOfType<MainShellState>()?.switchTab(0);
             },
@@ -538,31 +757,51 @@ class _ReceiveScreenState extends State<ReceiveScreen> {
                         color: mintPrimary.withValues(alpha: 0.14),
                       ),
                       itemBuilder: (context, index) {
-                        return ListTile(
-                          dense: true,
-                          leading: const Icon(
-                            Icons.check_circle_rounded,
-                            color: mintPrimary,
-                            size: 20,
-                          ),
-                          title: Text(
-                            receivedFiles[index].name,
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: const TextStyle(
-                              fontSize: 13,
-                              color: textColor,
-                            ),
-                          ),
-                          trailing: IconButton(
-                            tooltip: 'Save a copy',
-                            onPressed: kIsWeb
-                                ? null
-                                : () => saveReceivedFile(receivedFiles[index]),
-                            icon: const Icon(
-                              Icons.download_outlined,
+                        final item = receivedFiles[index];
+                        return Material(
+                          color: Colors.transparent,
+                          child: ListTile(
+                            dense: true,
+                            onTap: kIsWeb ? null : () => openReceivedFile(item),
+                            leading: const Icon(
+                              Icons.check_circle_rounded,
+                              color: mintPrimary,
                               size: 20,
-                              color: cyanPrimary,
+                            ),
+                            title: Text(
+                              item.name,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: const TextStyle(
+                                fontSize: 13,
+                                color: textColor,
+                              ),
+                            ),
+                            trailing: Row(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                if (!kIsWeb)
+                                  IconButton(
+                                    visualDensity: VisualDensity.compact,
+                                    onPressed: () => showInFolder(item),
+                                    icon: const Icon(
+                                      Icons.folder_open_rounded,
+                                      size: 19,
+                                      color: mintPrimary,
+                                    ),
+                                  ),
+                                IconButton(
+                                  visualDensity: VisualDensity.compact,
+                                  onPressed: kIsWeb
+                                      ? null
+                                      : () => saveReceivedFile(item),
+                                  icon: const Icon(
+                                    Icons.download_outlined,
+                                    size: 19,
+                                    color: cyanPrimary,
+                                  ),
+                                ),
+                              ],
                             ),
                           ),
                         );
